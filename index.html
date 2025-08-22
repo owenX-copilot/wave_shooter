@@ -1,0 +1,671 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no" />
+<title>Wave Shooter · 波动射手（10波三选一版）</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#fff;font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto}
+  canvas{display:block;width:100vw;height:100vh;background:#000}
+  #ui{position:fixed;left:12px;top:12px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;z-index:10}
+  .pill{background:#1b1b1b;border:1px solid #333;border-radius:10px;padding:8px 12px}
+  .btn{cursor:pointer;background:#262626;border:1px solid #444;color:#fff;padding:8px 12px;border-radius:8px}
+  .btn:hover{border-color:#666}
+  #right{position:fixed;top:12px;right:12px;display:flex;gap:8px;z-index:10}
+  .bar{position:fixed;left:50%;transform:translateX(-50%);bottom:10px;display:flex;gap:8px;align-items:center;z-index:10}
+  .cd{width:90px;height:8px;background:#222;border:1px solid #444;border-radius:6px;overflow:hidden}
+  .cd>i{display:block;height:100%;width:0;background:#6cf}
+  .cd.r>i{background:#6fc}
+  .hint{position:fixed;bottom:14px;left:12px;color:#aaa;opacity:0.9}
+
+  /* 升级遮罩 */
+  #overlay{position:fixed;inset:0;background:rgba(0,0,0,.72);display:none;align-items:center;justify-content:center;z-index:20}
+  .card{background:#111;border:1px solid #333;border-radius:14px;max-width:720px;width:92%;padding:18px 18px 14px}
+  .card h3{margin:0 0 8px;font-size:18px}
+  .opts{display:grid;grid-template-columns:1fr;gap:10px}
+  .opt{cursor:pointer;border:1px solid #444;border-radius:10px;background:#191919;padding:12px}
+  .opt:hover{border-color:#68d391;background:#1f1f1f}
+  .opt small{color:#aaa}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="ui">
+  <div class="pill" id="hud"></div>
+  <div class="btn" id="fireL">左波 Q</div>
+  <div class="btn" id="fireBoth">双发 Space</div>
+  <div class="btn" id="fireR">右波 E</div>
+  <div class="btn" id="pauseBtn">暂停 P</div>
+  <div class="btn" id="resetBtn">重开 R</div>
+  <div class="btn" id="shopBtn">商店 S</div>
+</div>
+<!-- 历史buff窗口 -->
+<div id="buffHistoryPanel" class="pill" style="position:fixed;left:12px;top:70px;z-index:12;max-width:220px;">
+  <div id="buffHistoryHeader" style="cursor:pointer;font-weight:bold;user-select:none;">已选Buff历史 ▼</div>
+  <div id="buffHistoryList" style="display:none;margin-top:8px;max-height:260px;overflow-y:auto;"></div>
+</div>
+<div id="right" class="pill"></div>
+<div class="bar">
+  <div class="cd" title="左发射冷却"><i id="cdL"></i></div>
+  <div class="cd r" title="右发射冷却"><i id="cdR"></i></div>
+</div>
+<div class="hint">←/→ 或 A/D 移动飞船；Q / E / 空格 发射波；每 10 波暂停后随机 3 选 1；S 打开商店</div>
+
+<!-- 升级遮罩 -->
+<div id="overlay">
+  <div class="card">
+    <h3>阶段奖励（任选其一）</h3>
+    <div class="opts" id="optList"></div>
+    <div style="margin-top:8px;color:#aaa">提示：本阶段赠送，不消耗金币；加成可叠加</div>
+  </div>
+</div>
+
+<!-- 商店遮罩 -->
+<div id="shopOverlay" style="position:fixed;inset:0;background:rgba(0,0,0,.72);display:none;align-items:center;justify-content:center;z-index:20">
+  <div class="card" style="max-width:500px;">
+    <h3>商店</h3>
+    <div style="margin-bottom:10px;color:#ffd166">当前金币：<span id="shopCoins">0</span></div>
+    <div class="opts" id="shopList"></div>
+    <div style="margin-top:12px;text-align:center;">
+      <button class="btn" id="shopClose">关闭商店</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(()=>{
+/* ========= 画布与初始 ========= */
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W=innerWidth, H=innerHeight;
+function resize(){
+  W=innerWidth; H=innerHeight; canvas.width=W; canvas.height=H;
+  ship.y = H - 80; if (!ship.x) ship.x = W/2;
+}
+addEventListener('resize', resize, {passive:true});
+
+/* 星野背景（前进感） */
+const stars = [];
+function initStars(){
+  stars.length = 0;
+  const layers = [0.3, 0.6, 1.0];
+  for (let L=0; L<3; L++){
+    for (let i=0;i<100;i++){
+      stars.push({
+        x: Math.random()*W,
+        y: Math.random()*H,
+        v: 30 + 80*layers[L],
+        a: 0.3 + 0.4*layers[L],
+        r: 0.5 + 1.2*layers[L]
+      });
+    }
+  }
+}
+
+/* ========= 常量与阈值 ========= */
+const ENEMY_BASE_V = 95;
+const ENEMY_STEP_V = 6;            // 每两波小幅上升
+const ENEMY_MAX_V  = 160;          // 绝对速度上限（不超过）
+const CAP_ENEMIES  = 15;           // ★ 同屏上限：15
+const MIN_WAVE_GAP = 1.40;         // 波间休息
+const ENEMY_COUNT_RESTORE_THRESHOLD = 6;   // ★ 数量恢复阈值：低于它→后续增长到这里后停止
+const ENEMY_SPEED_RESTORE_THRESHOLD = 130; // ★ 速度恢复阈值：同理（可调）
+
+const ENEMY_R      = 12;
+const SHIP_W       = 42, SHIP_H = 20;
+const SRC_OFFSET   = 16;
+
+/* 波参数（可被升级影响） */
+let ringSpeed    = 230;            // 波前速度（可被 -1%）
+const ringSpeedBase = 230;        // 波速初始值
+let ringThick    = 6;              // 命中判定厚度
+let ringLine     = 2.2;            // 渲染线宽
+let waveDamage   = 1;              // ★ 单个波伤害（可被 +1）
+let fireCdBase   = 0.38;           // 左/右 单发冷却（可被 -1%）
+let bothCdBase   = 0.55;           // 双发冷却（可被 -1%）
+let cdMult       = 1.0;            // 冷却乘子（叠乘）
+const cdMultMin = 0;              // 冷却最小值
+let speedMultEnemy = 1.0;          // 敌速乘子（-10%→×0.9 叠乘）
+let hpOffsetEnemy  = 0;            // 敌人HP 偏移（-2 可叠加，作用于新波）
+let countOffsetEnemy = 0;          // 敌人数 偏移（-1 可叠加，作用于新波）
+
+/* “恢复到阈值后暂停增长”的动态上限 */
+let speedCapActive = Infinity;     // 当被削慢到低于阈值后，后续增长最多到此值
+let countCapActive = Infinity;
+
+/* ========= 状态 ========= */
+let enemies = [];                  // {id,x,y,vy,hp,maxHp,alive}
+let waves   = [];                  // {x,y,t0,hit:Set,color}
+let waveNum = 1;
+let lives   = 3;
+let coins   = 0;
+let paused  = false;
+let overlayVisible = false;
+let awaitingUpgrade = false;       // 等待选择升级
+let lastT   = performance.now()/1000;
+let lastWaveSpawnAt = performance.now()/1000;
+let nextWaveAt = 0;
+let nextEnemyId = 1;
+let upgradeChosenWave = 0;        // 记录已选择升级的波次，防止重复弹窗
+let buffHistory = [];            // 记录已选buff历史
+let shopVisible = false;         // 商店是否显示
+let damagePurchaseCount = 0;     // 伤害购买次数
+
+/* 飞船 & 输入与冷却 */
+const ship = { x: 0, y: 0, vx: 0, speed: 360 };
+const keys = new Set();
+let cdL = 0, cdR = 0;
+
+/* HUD refs */
+const hud = document.getElementById('hud');
+const right = document.getElementById('right');
+const cdLbar = document.getElementById('cdL');
+const cdRbar = document.getElementById('cdR');
+const overlay = document.getElementById('overlay');
+const optList = document.getElementById('optList');
+const buffHistoryPanel = document.getElementById('buffHistoryPanel');
+const buffHistoryHeader = document.getElementById('buffHistoryHeader');
+const buffHistoryList = document.getElementById('buffHistoryList');
+const shopOverlay = document.getElementById('shopOverlay');
+const shopList = document.getElementById('shopList');
+const shopCoins = document.getElementById('shopCoins');
+
+/* ========= 工具 ========= */
+const nowSec = ()=> performance.now()/1000;
+const clamp  = (v,a,b)=> Math.max(a, Math.min(b,v));
+const dist   = (x1,y1,x2,y2)=> Math.hypot(x1-x2, y1-y2);
+
+/* ========= 波次规律 ========= */
+/* b = floor((w+1)/2)
+   count = floor((b+1)/2)
+   hp    = floor((b+2)/2) */
+function baseSpecForWave(w){
+  const b = Math.floor((w+1)/2);
+  const baseCount = Math.floor((b+1)/2);
+  const baseHp    = Math.floor((b+2)/2);
+  const step = Math.floor((b-1)/2);
+  const baseSpeed = Math.min(ENEMY_BASE_V + ENEMY_STEP_V * step, ENEMY_MAX_V);
+  return { b, baseCount, baseHp, baseSpeed };
+}
+
+/* 应用玩家改动、阈值与上限 → 实际数值 */
+function realizedSpecForWave(w){
+  const { b, baseCount, baseHp, baseSpeed } = baseSpecForWave(w);
+
+  // 数量：偏移 & 阈值恢复与暂停增长
+  let countEff = Math.max(1, baseCount + countOffsetEnemy);
+  // 若被削到低于阈值，则允许增长到阈值为止
+  if (countEff < ENEMY_COUNT_RESTORE_THRESHOLD) {
+    countCapActive = ENEMY_COUNT_RESTORE_THRESHOLD;
+  }
+  if (isFinite(countCapActive)) countEff = Math.min(countEff, countCapActive);
+  countEff = Math.min(countEff, CAP_ENEMIES);
+
+  // HP：偏移（永久生效，最少 1）
+  let hpEff = Math.max(1, baseHp + hpOffsetEnemy);
+
+  // 速度：乘子 & 阈值恢复与暂停增长
+  let speedEff = Math.min(baseSpeed * speedMultEnemy, ENEMY_MAX_V);
+  if (speedEff < ENEMY_SPEED_RESTORE_THRESHOLD) {
+    speedCapActive = ENEMY_SPEED_RESTORE_THRESHOLD;
+  }
+  if (isFinite(speedCapActive)) speedEff = Math.min(speedEff, speedCapActive);
+
+  return { countEff, hpEff, speedEff, b };
+}
+
+/* ========= 生成一波（返回是否成功） ========= */
+function spawnWave(w){
+  const { countEff, hpEff, speedEff } = realizedSpecForWave(w);
+  const active = enemies.filter(e=>e.alive).length;
+  if (active + countEff > CAP_ENEMIES){
+    nextWaveAt = nowSec() + 0.6; // 稍后再尝试（不涨波次）
+    return false;
+  }
+  const lanes = countEff;
+  for (let i=0;i<countEff;i++){
+    const x = ((i+1)/(lanes+1))* (W*0.86) + (W*0.07);
+    enemies.push({ id: nextEnemyId++, x, y: -30, vy: speedEff, hp: hpEff, maxHp: hpEff, alive: true });
+  }
+  lastWaveSpawnAt = nowSec();
+  return true;
+}
+
+/* ========= 发射波 ========= */
+function fireLeft(){
+  if (cdL>0 || paused || overlayVisible || shopVisible) return;
+  waves.push({x: ship.x - SRC_OFFSET, y: ship.y, t0: nowSec(), hit:new Set(), color:'rgba(124,196,255,0.95)'});
+  cdL = fireCdBase * cdMult;
+}
+function fireRight(){
+  if (cdR>0 || paused || overlayVisible || shopVisible) return;
+  waves.push({x: ship.x + SRC_OFFSET, y: ship.y, t0: nowSec(), hit:new Set(), color:'rgba(64,240,180,0.95)'});
+  cdR = fireCdBase * cdMult;
+}
+function fireBoth(){
+  if (cdL>0 || cdR>0 || paused || overlayVisible || shopVisible) return;
+  waves.push({x: ship.x - SRC_OFFSET, y: ship.y, t0: nowSec(), hit:new Set(), color:'rgba(124,196,255,0.95)'});
+  waves.push({x: ship.x + SRC_OFFSET, y: ship.y, t0: nowSec(), hit:new Set(), color:'rgba(64,240,180,0.95)'});
+  cdL = cdR = bothCdBase * cdMult;
+}
+
+/* ========= 输入 ========= */
+addEventListener('keydown', e=>{
+  if (e.repeat) return;
+  if (e.code==='ArrowLeft' || e.code==='KeyA') keys.add('L');
+  if (e.code==='ArrowRight'|| e.code==='KeyD') keys.add('R');
+  if (e.code==='KeyQ') fireLeft();
+  if (e.code==='KeyE') fireRight();
+  if (e.code==='Space'){ e.preventDefault(); fireBoth(); }
+  if (e.code==='KeyP') { if (!overlayVisible && !shopVisible) paused = !paused; }
+  if (e.code==='KeyR') resetGame();
+  if (e.code==='KeyS') { if (!overlayVisible && !paused) showShop(); }
+});
+addEventListener('keyup', e=>{
+  if (e.code==='ArrowLeft' || e.code==='KeyA') keys.delete('L');
+  if (e.code==='ArrowRight'|| e.code==='KeyD') keys.delete('R');
+});
+
+// 触控：左右半屏移动，中间点双发
+let touchMoveId=null;
+canvas.addEventListener('pointerdown', e=>{
+  if (overlayVisible || shopVisible) return;
+  canvas.setPointerCapture(e.pointerId);
+  touchMoveId = e.pointerId;
+  if (e.clientX < W*0.33) keys.add('L');
+  else if (e.clientX > W*0.67) keys.add('R');
+  else fireBoth();
+});
+canvas.addEventListener('pointermove', e=>{
+  if (overlayVisible || shopVisible) return;
+  if (touchMoveId!==e.pointerId) return;
+  ship.x = clamp(e.clientX, 30, W-30);
+});
+canvas.addEventListener('pointerup', e=>{
+  keys.delete('L'); keys.delete('R');
+  touchMoveId=null;
+});
+
+// UI 按钮
+document.getElementById('fireL').onclick = ()=> fireLeft();
+document.getElementById('fireR').onclick = ()=> fireRight();
+document.getElementById('fireBoth').onclick = ()=> fireBoth();
+document.getElementById('pauseBtn').onclick = ()=> { if(!overlayVisible && !shopVisible) paused=!paused; };
+document.getElementById('resetBtn').onclick = resetGame;
+document.getElementById('shopBtn').onclick = ()=> { if(!overlayVisible && !paused) showShop(); };
+document.getElementById('shopClose').onclick = closeShop;
+
+/* ========= 升级池 & 抽取 ========= */
+const UPG_POOL = [
+  {id:'life',   name:'命数 +1', desc:'增加一条命', apply:()=>{ lives += 1; }},
+  {id:'cd',     name:'冷却 -5%', desc:'左/右/双发冷却减少 5%', apply:()=>{
+    cdMult *= 0.95;
+    if (cdMult < cdMultMin) cdMult = cdMultMin;
+  }},
+  {id:'wavespd',name:'波速 -5%', desc:'水波扩张更慢，留场时间更久', apply:()=>{
+    ringSpeed *= 0.95;
+    if (ringSpeed < ringSpeedBase*0.1) ringSpeed = ringSpeedBase*0.1;
+  }},
+  {id:'dmg',    name:'单个波伤害 +1', desc:'单环伤害增加（可叠加）', apply:()=>{ waveDamage += 1; }},
+  {id:'eslow',  name:'敌速 -10%', desc:'敌人移动速度降低 10%', apply:()=>{ speedMultEnemy *= 0.9; }},
+  {id:'ehp-2',  name:'敌方血量 -2（永久）', desc:'后续新敌人基础血量 -2（可叠加，至少为 1）', apply:()=>{ hpOffsetEnemy -= 2; }},
+  {id:'ecount-1',name:'敌方数量 -1', desc:'后续新波敌人数量 -1（至少为 1）', apply:()=>{ countOffsetEnemy -= 1; }},
+];
+
+// 随机抽 3 个不同选项
+function pick3(){
+  // 动态过滤buff选项（严格判定选择次数）
+  const pool = UPG_POOL.filter(opt => {
+    if (opt.id === 'cd' && cdMult <= cdMultMin + 0.0001) return false;
+    if (opt.id === 'wavespd' && ringSpeed <= ringSpeedBase*0.1 + 0.0001) return false;
+    return true;
+  });
+  const idx = [...pool.keys()];
+  for (let i=idx.length-1;i>0;i--){
+    const j = Math.floor(Math.random()*(i+1));
+    [idx[i],idx[j]] = [idx[j],idx[i]];
+  }
+  return idx.slice(0,3).map(i=>pool[i]);
+}
+
+function showOverlay(){
+  overlayVisible = true; paused = true; awaitingUpgrade = true;
+  optList.innerHTML = '';
+  const picks = pick3();
+  picks.forEach(opt=>{
+    const div = document.createElement('div');
+    div.className = 'opt';
+    div.innerHTML = `<b>${opt.name}</b><br/><small>${opt.desc}</small>`;
+    div.onclick = ()=>{
+      opt.apply();
+  // 记录buff历史
+  buffHistory.push({wave: waveNum, name: opt.name, desc: opt.desc});
+  updateBuffHistoryPanel();
+      // 被削到低于阈值时，允许“恢复到阈值后暂停增长”
+      const specNext = realizedSpecForWave(waveNum+1);
+      if (specNext.countEff < ENEMY_COUNT_RESTORE_THRESHOLD) countCapActive = ENEMY_COUNT_RESTORE_THRESHOLD;
+      if (specNext.speedEff < ENEMY_SPEED_RESTORE_THRESHOLD) speedCapActive = ENEMY_SPEED_RESTORE_THRESHOLD;
+
+      overlay.style.display='none';
+      overlayVisible = false; paused = false; awaitingUpgrade = false;
+  upgradeChosenWave = waveNum; // 记录本轮已选择升级
+      nextWaveAt = nowSec() + MIN_WAVE_GAP; // 选择后延迟开波
+    };
+    optList.appendChild(div);
+  });
+  overlay.style.display = 'flex';
+}
+
+// 商店系统
+const SHOP_ITEMS = [
+  {
+    id: 'life',
+    name: '命数 +1',
+    desc: '增加一条命',
+    price: () => 500,
+    canBuy: () => true,
+    buy: () => { lives += 1; }
+  },
+  {
+    id: 'damage',
+    name: '单次伤害 +1',
+    desc: '单环伤害增加',
+    price: () => 50 + damagePurchaseCount * 100,
+    canBuy: () => true,
+    buy: () => { waveDamage += 1; damagePurchaseCount++; }
+  },
+  {
+    id: 'wavespeed',
+    name: '波速 -1%',
+    desc: '水波扩张更慢，留场时间更久',
+    price: () => 50,
+    canBuy: () => ringSpeed > ringSpeedBase * 0.1 + 0.0001,
+    buy: () => { 
+      ringSpeed *= 0.99; 
+      if (ringSpeed < ringSpeedBase * 0.1) ringSpeed = ringSpeedBase * 0.1;
+    }
+  },
+  {
+    id: 'cooldown',
+    name: '冷却 -1%',
+    desc: '左/右/双发冷却减少 1%',
+    price: () => 50,
+    canBuy: () => cdMult > cdMultMin + 0.0001,
+    buy: () => { 
+      cdMult *= 0.99; 
+      if (cdMult < cdMultMin) cdMult = cdMultMin;
+    }
+  },
+  {
+    id: 'enemyslow',
+    name: '敌速 -10%',
+    desc: '敌人移动速度降低 10%',
+    price: () => 100,
+    canBuy: () => true,
+    buy: () => { speedMultEnemy *= 0.9; }
+  },
+  {
+    id: 'enemyhp',
+    name: '敌方血量 -2（永久）',
+    desc: '后续新敌人基础血量 -2',
+    price: () => 100,
+    canBuy: () => true,
+    buy: () => { hpOffsetEnemy -= 2; }
+  },
+  {
+    id: 'enemycount',
+    name: '敌方数量 -1',
+    desc: '后续新波敌人数量 -1',
+    price: () => 100,
+    canBuy: () => true,
+    buy: () => { countOffsetEnemy -= 1; }
+  }
+];
+
+function showShop(){
+  shopVisible = true; paused = true;
+  updateShopList();
+  shopOverlay.style.display = 'flex';
+}
+
+function closeShop(){
+  shopVisible = false; paused = false;
+  shopOverlay.style.display = 'none';
+}
+
+function updateShopList(){
+  shopCoins.textContent = coins;
+  shopList.innerHTML = '';
+  
+  SHOP_ITEMS.forEach(item => {
+    const price = item.price();
+    const canAfford = coins >= price;
+    const canBuy = item.canBuy();
+    const disabled = !canAfford || !canBuy;
+    
+    const div = document.createElement('div');
+    div.className = 'opt';
+    div.style.opacity = disabled ? '0.5' : '1';
+    div.style.cursor = disabled ? 'not-allowed' : 'pointer';
+    
+    if (!canBuy) {
+      div.style.background = '#2a2a2a';
+      div.style.borderColor = '#555';
+    }
+    
+    div.innerHTML = `
+      <b>${item.name}</b> - <span style="color:#ffd166">${price} 金币</span><br/>
+      <small>${item.desc}</small>
+      ${!canBuy ? '<br/><small style="color:#ff6b6b">已达上限</small>' : 
+        !canAfford ? '<br/><small style="color:#ff6b6b">金币不足</small>' : ''}
+    `;
+    
+    if (!disabled) {
+      div.onclick = () => {
+        if (coins >= price && item.canBuy()) {
+          coins -= price;
+          item.buy();
+          updateShopList();
+        }
+      };
+    }
+    
+    shopList.appendChild(div);
+  });
+}
+
+/* ========= 主循环 ========= */
+function update(dt){
+  // 星野
+  for (const s of stars){ s.y += s.v*dt; if (s.y > H){ s.y = -5; s.x = Math.random()*W; } }
+
+  // 船
+  ship.vx = (keys.has('L')?-1:0) + (keys.has('R')?1:0);
+  ship.x = clamp(ship.x + ship.vx * ship.speed * dt, 30, W-30);
+
+  // 冷却条（简单比例表现）
+  if (cdL>0) cdL = Math.max(0, cdL - dt);
+  if (cdR>0) cdR = Math.max(0, cdR - dt);
+  cdLbar.style.width = ((1 - (cdL/(cdL>0?cdL+dt:1))) * 100).toFixed(1) + '%';
+  cdRbar.style.width = ((1 - (cdR/(cdR>0?cdR+dt:1))) * 100).toFixed(1) + '%';
+
+  // 敌人运动 & 到底判定
+  for (const en of enemies){
+    if (!en.alive) continue;
+    en.y += en.vy * dt;
+    if (en.y > H - 60){ en.alive=false; lives--; }
+  }
+
+  // 波命中
+  const t = nowSec();
+  const maxR = Math.hypot(W,H)+30;
+  for (const w of waves){
+    // 暂停时波不扩展
+    if (paused) continue;
+    
+    // 恢复时重新设置t0，让波从暂停位置继续扩散
+    if (w.pausedR && !paused) {
+      w.t0 = t - w.pausedR / ringSpeed;
+      delete w.pausedR;
+    }
+    
+    const r = (t - w.t0) * ringSpeed;
+    w.dead = (r > maxR);
+    if (w.dead) continue;
+    for (const en of enemies){
+      if (!en.alive) continue;
+      if (w.hit.has(en.id)) continue; // 一个波对同一敌人只计一次
+      const d = dist(w.x,w.y,en.x,en.y);
+      if (Math.abs(d - r) <= ringThick){
+        w.hit.add(en.id);
+        en.hp -= waveDamage;
+        if (en.hp<=0){
+          en.alive=false;
+          coins += en.maxHp * 2; // 金币：初始HP*2
+        }
+      }
+    }
+  }
+  waves = waves.filter(w=>!w.dead);
+
+  // 是否清光
+  const aliveCnt = enemies.filter(e=>e.alive).length;
+  const allCleared = aliveCnt===0;
+
+  // 触发 10 波升级：清光后且当前波数是 10 的倍数
+  if (allCleared && !awaitingUpgrade && waveNum>0 && waveNum % 10 === 0 && !overlayVisible && upgradeChosenWave !== waveNum){
+    showOverlay();
+    return; // 暂停等待选择
+  }
+
+  // 波间间隔与生成（修复：只在生成成功后才涨波次）
+  if (allCleared && nextWaveAt === 0 && !overlayVisible) {
+    nextWaveAt = Math.max(lastWaveSpawnAt + MIN_WAVE_GAP, nowSec() + MIN_WAVE_GAP);
+  }
+  if (nextWaveAt > 0 && nowSec() >= nextWaveAt && !overlayVisible){
+    const ok = spawnWave(waveNum + 1); // 先尝试生成
+    if (ok) {
+      waveNum++;                       // ★ 成功才进入下一波
+      nextWaveAt = 0;
+    } else {
+      nextWaveAt = nowSec() + 0.6;     // 未成功则稍后重试（不涨波次）
+    }
+  }
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+
+  // 星野
+  for (const s of stars){
+    ctx.globalAlpha = s.a; ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,Math.PI*2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // 波
+  const t = nowSec();
+  for (const w of waves){
+    // 暂停时波不扩散，使用暂停时的半径
+    if (!w.pausedR && paused) {
+      w.pausedR = (t - w.t0) * ringSpeed; // 记录暂停时的半径
+    }
+    const r = paused ? (w.pausedR || 0) : (t - w.t0) * ringSpeed;
+    if (r<0) continue;
+    ctx.beginPath(); ctx.arc(w.x,w.y,r,0,Math.PI*2);
+    ctx.strokeStyle = w.color; ctx.lineWidth = ringLine; ctx.stroke();
+  }
+
+  // 敌人
+  for (const en of enemies){
+    if (!en.alive) continue;
+    ctx.beginPath(); ctx.arc(en.x,en.y,12,0,Math.PI*2);
+    ctx.fillStyle='#e06666'; ctx.fill();
+    ctx.strokeStyle='#3a0f12'; ctx.lineWidth=2; ctx.stroke();
+    // HP
+    ctx.fillStyle='#fff'; ctx.font='bold 12px system-ui';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(en.hp, en.x, en.y);
+  }
+
+  // 飞船
+  ctx.save();
+  ctx.translate(ship.x, ship.y);
+  ctx.beginPath();
+  ctx.moveTo(0,-SHIP_H/2); ctx.lineTo(-SHIP_W/2,SHIP_H/2); ctx.lineTo(SHIP_W/2,SHIP_H/2);
+  ctx.closePath(); ctx.fillStyle='#6cf'; ctx.fill();
+  // 波源点
+  ctx.fillStyle='#0c3853'; ctx.beginPath(); ctx.arc(-SRC_OFFSET,0,5,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#0f4a3d'; ctx.beginPath(); ctx.arc( SRC_OFFSET,0,5,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+
+  // HUD
+  const spec = realizedSpecForWave(waveNum);
+  const aliveCnt = enemies.filter(e=>e.alive).length;
+  hud.innerHTML = `波次 <b>#${waveNum}</b> ｜ 当前怪 <b>${aliveCnt}</b> / 本波应有 <b>${spec.countEff}</b> ｜ HP/怪 <b>${spec.hpEff}</b> ｜ 命数 <b style="color:${lives>1?'#6fc':'#ffb26b'}">${lives}</b> ｜ <span style="color:#ffd166">金币 <b>${coins}</b></span>`;
+  right.innerHTML = `同屏上限：${CAP_ENEMIES} ｜ 数量阈值：${ENEMY_COUNT_RESTORE_THRESHOLD} ｜ 速度阈值：${ENEMY_SPEED_RESTORE_THRESHOLD}`;
+
+  if (lives<=0){
+    ctx.fillStyle='rgba(0,0,0,0.65)'; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='#fff'; ctx.font='bold 28px system-ui';
+    ctx.textAlign='center'; ctx.fillText('游戏结束 - 按 R 重开', W/2, H/2);
+  }
+}
+
+function resetGame(){
+  enemies.length = 0; waves.length = 0;
+  waveNum = 1; lives = 3; coins = 0;
+  cdL = cdR = 0;
+  // 重置动态上限
+  speedCapActive = Infinity;
+  countCapActive = Infinity;
+  nextWaveAt = 0; lastWaveSpawnAt = nowSec();
+  overlay.style.display='none'; overlayVisible = false; awaitingUpgrade=false; paused=false;
+  shopOverlay.style.display='none'; shopVisible = false;
+  upgradeChosenWave = 0;
+  buffHistory = [];
+  damagePurchaseCount = 0;
+  updateBuffHistoryPanel();
+  spawnWave(waveNum);
+}
+// 更新buff历史面板内容
+function updateBuffHistoryPanel(){
+  if (!buffHistory.length) {
+    buffHistoryList.innerHTML = '<span style="color:#aaa">暂无历史记录</span>';
+    return;
+  }
+  buffHistoryList.innerHTML = buffHistory.map(b=>
+    `<div style='margin-bottom:6px;'><b>第${b.wave}波</b>：${b.name}<br/><small style='color:#aaa'>${b.desc}</small></div>`
+  ).join('');
+}
+// 折叠/展开逻辑
+buffHistoryHeader.onclick = function(){
+  if (buffHistoryList.style.display==='none') {
+    buffHistoryList.style.display='block';
+    buffHistoryHeader.innerHTML = '已选Buff历史 ▲';
+  } else {
+    buffHistoryList.style.display='none';
+    buffHistoryHeader.innerHTML = '已选Buff历史 ▼';
+  }
+};
+updateBuffHistoryPanel();
+// 页面可见性检测，切屏/最小化自动暂停
+document.addEventListener('visibilitychange', function(){
+  if (document.visibilityState === 'hidden') {
+    if (!paused && !overlayVisible) paused = true;
+  }
+});
+
+/* ========= 启动 ========= */
+function loop(){
+  requestAnimationFrame(loop);
+  if (lives<=0 || paused){ draw(); return; }
+  const t = nowSec(); const dt = Math.min(0.05, t - lastT); lastT = t;
+  update(dt); draw();
+}
+resize(); initStars(); resetGame(); loop();
+})();
+</script>
+</body>
+</html>
